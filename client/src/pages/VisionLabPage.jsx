@@ -24,8 +24,6 @@ import {
   Radio
 } from 'lucide-react';
 import { io } from 'socket.io-client';
-import * as tf from '@tensorflow/tfjs';
-import * as cocoSsd from '@tensorflow-models/coco-ssd';
 
 import { useIslandStore } from '../store/useIslandStore.js';
 import { useSimulationStore } from '../store/useSimulationStore.js';
@@ -33,30 +31,14 @@ import PairingPanel from '../components/vision/PairingPanel.jsx';
 import ConnectionDoctor from '../components/vision/ConnectionDoctor.jsx';
 import { sounds } from '../lib/utils.js';
 import { createVisionHostPeer } from '../lib/visionPeerBridge.js';
+import { loadCocoModelSingleton, getLoadedCocoModel, getActiveTfBackend } from '../lib/cocoVisionModel.js';
 
-// Module-level Singleton for COCO-SSD Model
-let cachedModelPromise = null;
 let cachedModel = null;
 
 async function loadModelSingleton(onProgress) {
-  if (cachedModel) return cachedModel;
-  if (!cachedModelPromise) {
-    cachedModelPromise = (async () => {
-      onProgress?.('Initializing TensorFlow runtime...');
-      await tf.ready();
-      try {
-        await tf.setBackend('webgl');
-      } catch (err) {
-        console.warn('WebGL backend unavailable, falling back to CPU:', err);
-        await tf.setBackend('cpu');
-      }
-      onProgress?.('Downloading COCO-SSD MobileNetV2...');
-      const model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
-      cachedModel = model;
-      return model;
-    })();
-  }
-  return cachedModelPromise;
+  const model = await loadCocoModelSingleton(onProgress);
+  cachedModel = model;
+  return model;
 }
 
 export default function VisionLabPage() {
@@ -101,6 +83,11 @@ export default function VisionLabPage() {
   // Refs
   const videoRef = useRef(null);
   const remotePhoneVideoRef = useRef(null);
+  const phonePreviewImgRef = useRef(null);
+  const phoneOverlayCanvasRef = useRef(null);
+  const desktopPhoneCountRef = useRef(0);
+  const phoneReportedCountRef = useRef(0);
+  const phoneAppliancesRef = useRef({ lights: 0, acs: 0 });
   const canvasRef = useRef(null);
   const sampleCanvasRef = useRef(null);
   const animFrameRef = useRef(null);
@@ -125,7 +112,7 @@ export default function VisionLabPage() {
       .then((model) => {
         if (isMounted) {
           setModelStatus('ready');
-          setActiveBackend(tf.getBackend() || 'webgl');
+          setActiveBackend(getActiveTfBackend());
           setStatusMessage('Model ready');
         }
       })
@@ -163,12 +150,19 @@ export default function VisionLabPage() {
     };
 
     const handlePhoneUpdatePayload = (data) => {
-      const count = Number(data.personCount) || 0;
+      const phoneCount = Number(data.personCount) || 0;
+      phoneReportedCountRef.current = phoneCount;
+      const mergedCount = Math.max(phoneCount, desktopPhoneCountRef.current);
+
+      const lights = Number(data.lightCount ?? phoneAppliancesRef.current.lights) || 0;
+      const acs = Number(data.acCount ?? phoneAppliancesRef.current.acs) || 0;
+      phoneAppliancesRef.current = { lights, acs };
+
       setPhoneConnected(true);
-      setOccupancyCount(count);
-      setVisionDetectedCount(count);
-      if (data.lightCount !== undefined) setPhoneLights(Number(data.lightCount));
-      if (data.acCount !== undefined) setPhoneAcs(Number(data.acCount));
+      setOccupancyCount(mergedCount);
+      setVisionDetectedCount(mergedCount);
+      if (data.lightCount !== undefined) setPhoneLights(lights);
+      if (data.acCount !== undefined) setPhoneAcs(acs);
       if (data.totalWatts !== undefined) setPhoneWatts(Number(data.totalWatts));
       setFps(data.fps || 30);
       setLatencyMs(18);
@@ -178,11 +172,14 @@ export default function VisionLabPage() {
         setPhonePreview(data.preview);
       }
 
-      const hasAppliances = (Number(data.lightCount || 0) > 0) || (Number(data.acCount || 0) > 0);
-      setGhostDetected(count === 0 && hasAppliances);
+      const hasAppliances = lights > 0 || acs > 0;
+      setGhostDetected(mergedCount === 0 && hasAppliances);
     };
 
     const handlePhoneDisconnectedPayload = () => {
+      phoneReportedCountRef.current = 0;
+      desktopPhoneCountRef.current = 0;
+      phoneAppliancesRef.current = { lights: 0, acs: 0 };
       setPhoneConnected(false);
       setPhonePreview(null);
       setRemoteVideoStream(null);
@@ -221,20 +218,27 @@ export default function VisionLabPage() {
         });
       },
       onData: (data) => {
-        const count = Number(data.personCount) || 0;
+        const phoneCount = Number(data.personCount) || 0;
+        phoneReportedCountRef.current = phoneCount;
+        const mergedCount = Math.max(phoneCount, desktopPhoneCountRef.current);
+
+        const lights = Number(data.lightCount ?? phoneAppliancesRef.current.lights) || 0;
+        const acs = Number(data.acCount ?? phoneAppliancesRef.current.acs) || 0;
+        phoneAppliancesRef.current = { lights, acs };
+
         setPhoneConnected(true);
-        setOccupancyCount(count);
-        setVisionDetectedCount(count);
-        if (data.lightCount !== undefined) setPhoneLights(Number(data.lightCount));
-        if (data.acCount !== undefined) setPhoneAcs(Number(data.acCount));
+        setOccupancyCount(mergedCount);
+        setVisionDetectedCount(mergedCount);
+        if (data.lightCount !== undefined) setPhoneLights(lights);
+        if (data.acCount !== undefined) setPhoneAcs(acs);
         if (data.totalWatts !== undefined) setPhoneWatts(Number(data.totalWatts));
         setFps(data.fps || 30);
         setLatencyMs(14);
         setLastFrameTime(Date.now());
         if (data.preview) setPhonePreview(data.preview);
 
-        const hasAppliances = (Number(data.lightCount || 0) > 0) || (Number(data.acCount || 0) > 0);
-        setGhostDetected(count === 0 && hasAppliances);
+        const hasAppliances = lights > 0 || acs > 0;
+        setGhostDetected(mergedCount === 0 && hasAppliances);
       },
       onStream: (stream) => {
         setRemoteVideoStream(stream);
@@ -244,6 +248,9 @@ export default function VisionLabPage() {
         }
       },
       onDisconnected: () => {
+        phoneReportedCountRef.current = 0;
+        desktopPhoneCountRef.current = 0;
+        phoneAppliancesRef.current = { lights: 0, acs: 0 };
         setPhoneConnected(false);
         setPhonePreview(null);
         setRemoteVideoStream(null);
@@ -264,6 +271,101 @@ export default function VisionLabPage() {
       remotePhoneVideoRef.current.play().catch(() => {});
     }
   }, [remoteVideoStream]);
+
+  // Desktop GPU COCO-SSD Backup Inference on Incoming Phone Stream (Video OR Preview Image)
+  useEffect(() => {
+    if (sourceMode !== 'phone' || (!remoteVideoStream && !phonePreview)) return;
+
+    let cancelled = false;
+    let busy = false;
+
+    const runDesktopPhoneDetection = async () => {
+      if (cancelled || busy) return;
+      const model = getLoadedCocoModel() || cachedModel;
+      if (!model) return;
+
+      const sourceEl = remoteVideoStream && remotePhoneVideoRef.current?.readyState >= 2
+        ? remotePhoneVideoRef.current
+        : phonePreviewImgRef.current;
+
+      if (!sourceEl) return;
+      const srcW = sourceEl.videoWidth || sourceEl.naturalWidth || 0;
+      const srcH = sourceEl.videoHeight || sourceEl.naturalHeight || 0;
+      if (srcW === 0 || srcH === 0) return;
+
+      busy = true;
+      const t0 = performance.now();
+      try {
+        const predictions = await model.detect(sourceEl);
+        if (cancelled) return;
+        const elapsed = Math.round(performance.now() - t0);
+        setLatencyMs(elapsed);
+
+        const persons = predictions.filter((p) => p.class === 'person' && p.score >= 0.32);
+        const devices = predictions.filter((p) => ['laptop', 'tv', 'cell phone', 'monitor'].includes(p.class) && p.score >= 0.35);
+
+        desktopPhoneCountRef.current = persons.length;
+        const mergedCount = Math.max(persons.length, phoneReportedCountRef.current);
+        setOccupancyCount(mergedCount);
+        setVisionDetectedCount(mergedCount);
+
+        const { lights, acs } = phoneAppliancesRef.current;
+        setGhostDetected(mergedCount === 0 && (lights > 0 || acs > 0));
+
+        const overlay = phoneOverlayCanvasRef.current;
+        if (overlay) {
+          overlay.width = srcW;
+          overlay.height = srcH;
+          const ctx = overlay.getContext('2d');
+          ctx.clearRect(0, 0, srcW, srcH);
+
+          persons.forEach((p) => {
+            const [x, y, w, h] = p.bbox;
+            ctx.strokeStyle = '#00ffaa';
+            ctx.lineWidth = 3;
+            ctx.shadowColor = '#00ffaa';
+            ctx.shadowBlur = 10;
+            ctx.strokeRect(x, y, w, h);
+            ctx.shadowBlur = 0;
+
+            const label = `👤 person ${Math.round(p.score * 100)}%`;
+            ctx.font = 'bold 12px monospace';
+            const tw = ctx.measureText(label).width;
+            ctx.fillStyle = 'rgba(0, 20, 15, 0.85)';
+            ctx.fillRect(x, y > 22 ? y - 20 : y + 2, tw + 12, 18);
+            ctx.fillStyle = '#00ffaa';
+            ctx.fillText(label, x + 6, y > 22 ? y - 7 : y + 15);
+          });
+
+          devices.forEach((dev) => {
+            const [x, y, w, h] = dev.bbox;
+            ctx.strokeStyle = '#a855f7';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x, y, w, h);
+            const label = `⚡ ${dev.class} ${Math.round(dev.score * 100)}%`;
+            ctx.font = 'bold 11px monospace';
+            const tw = ctx.measureText(label).width;
+            ctx.fillStyle = 'rgba(20, 5, 35, 0.85)';
+            ctx.fillRect(x, y > 20 ? y - 18 : y + 2, tw + 10, 16);
+            ctx.fillStyle = '#d8b4fe';
+            ctx.fillText(label, x + 5, y > 20 ? y - 6 : y + 14);
+          });
+        }
+      } catch (e) {
+        // Ignore transient decode frame issues
+      } finally {
+        busy = false;
+      }
+    };
+
+    const timer = setInterval(runDesktopPhoneDetection, 220);
+    runDesktopPhoneDetection();
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [sourceMode, remoteVideoStream, phonePreview, setVisionDetectedCount]);
 
   const fileInputRef = useRef(null);
 
@@ -689,7 +791,7 @@ export default function VisionLabPage() {
               <div className="w-full h-full overflow-y-auto">
                 {(phonePreview || remoteVideoStream) ? (
                   <div className="relative w-full h-full flex flex-col items-center justify-center bg-black">
-                    {remoteVideoStream && !phonePreview ? (
+                    {remoteVideoStream ? (
                       <video
                         ref={remotePhoneVideoRef}
                         autoPlay
@@ -699,11 +801,16 @@ export default function VisionLabPage() {
                       />
                     ) : (
                       <img
+                        ref={phonePreviewImgRef}
                         src={phonePreview}
                         alt="Live Phone Camera Preview"
                         className="w-full h-full object-contain"
                       />
                     )}
+                    <canvas
+                      ref={phoneOverlayCanvasRef}
+                      className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                    />
 
                     {/* Top Left: Live Status Chip */}
                     <div className="absolute top-4 left-4 flex items-center gap-2 bg-black/80 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/15 text-xs font-mono shadow-xl">

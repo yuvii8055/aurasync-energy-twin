@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { sounds } from '../lib/utils.js';
 import { createVisionClientPeer } from '../lib/visionPeerBridge.js';
+import { loadCocoModelSingleton, getLoadedCocoModel } from '../lib/cocoVisionModel.js';
 
 export default function PhoneCameraPage() {
   const { token: paramToken } = useParams();
@@ -43,6 +44,7 @@ export default function PhoneCameraPage() {
   const [roomInfo, setRoomInfo] = useState({ roomId: queryRoom || 'main-204', shortCode: extractedCode });
   const [socketStatus, setSocketStatus] = useState('connecting'); // 'connecting' | 'connected' | 'reconnecting' | 'error'
   const [peerStatus, setPeerStatus] = useState('connecting');
+  const [aiModelReady, setAiModelReady] = useState(Boolean(getLoadedCocoModel()));
 
   // Hardware Camera & Broadcast States
   // 'idle' = Standby (NOT broadcasting, zero detection HUD)
@@ -69,6 +71,37 @@ export default function PhoneCameraPage() {
   const [manualOffsetP, setManualOffsetP] = useState(0);
   const [manualOffsetL, setManualOffsetL] = useState(0);
   const [manualOffsetA, setManualOffsetA] = useState(0);
+
+  // Synced Refs for live RAF loop access without stale closures
+  const filterModeRef = useRef(filterMode);
+  const manualOffsetsRef = useRef({ p: 0, l: 0, a: 0 });
+  const fpsRef = useRef(30);
+  const cocoPersonsRef = useRef([]);
+  const isCocoBusyRef = useRef(false);
+  const lastCocoRunRef = useRef(0);
+
+  useEffect(() => {
+    filterModeRef.current = filterMode;
+  }, [filterMode]);
+
+  useEffect(() => {
+    manualOffsetsRef.current = { p: manualOffsetP, l: manualOffsetL, a: manualOffsetA };
+  }, [manualOffsetP, manualOffsetL, manualOffsetA]);
+
+  // Eagerly load TensorFlow COCO-SSD model on mobile device
+  useEffect(() => {
+    let mounted = true;
+    loadCocoModelSingleton()
+      .then(() => {
+        if (mounted) setAiModelReady(true);
+      })
+      .catch((err) => {
+        console.warn('Mobile COCO-SSD init skipped, using optical detector:', err?.message);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   // High-Speed Canvas Refs (Zero GC)
   const videoRef = useRef(null);
@@ -345,8 +378,7 @@ export default function PhoneCameraPage() {
     }
   };
 
-  // 6. Dynamic Real-Time Edge Vision Engine (Zero Dummy Injection!)
-  // Only detects what is GENUINELY in front of the lens!
+  // 6. Real-Time Hybrid Edge Vision Engine (TensorFlow COCO-SSD + Optical Light/AC Sensors)
   const startDynamicVisionEngine = () => {
     let frameIndex = 0;
 
@@ -354,7 +386,7 @@ export default function PhoneCameraPage() {
       const video = videoRef.current;
       const canvas = overlayCanvasRef.current;
 
-      if (!video || video.readyState < 2) {
+      if (!video || video.readyState < 2 || video.videoWidth === 0) {
         animFrameRef.current = requestAnimationFrame(visionLoop);
         return;
       }
@@ -371,7 +403,31 @@ export default function PhoneCameraPage() {
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, vW, vH);
 
-      // Analyze optical features every 5th frame on ultra-fast 100x75 buffer (takes < 0.6ms)
+      const now = performance.now();
+      const cocoModel = getLoadedCocoModel();
+
+      // (1) Async Non-Overlapping TensorFlow COCO-SSD Person Detection (~5-6 Hz on mobile)
+      if (cocoModel && !isCocoBusyRef.current && now - lastCocoRunRef.current >= 180) {
+        isCocoBusyRef.current = true;
+        lastCocoRunRef.current = now;
+        cocoModel
+          .detect(video)
+          .then((predictions) => {
+            const persons = predictions
+              .filter((p) => p.class === 'person' && p.score >= 0.32)
+              .map((p) => ({
+                bbox: p.bbox,
+                label: `👤 Person ${Math.round(p.score * 100)}%`
+              }));
+            cocoPersonsRef.current = persons;
+          })
+          .catch(() => {})
+          .finally(() => {
+            isCocoBusyRef.current = false;
+          });
+      }
+
+      // (2) Fast Optical Feature Pass every 5th frame (< 0.6ms on 100x75 buffer)
       if (frameIndex % 5 === 0) {
         try {
           if (!sampleCanvasRef.current) {
@@ -393,118 +449,105 @@ export default function PhoneCameraPage() {
           }
           const avgLuma = totalLuma / (d.length / 16);
 
-          // -------------------------------------------------------------
-          // (A) Real Optical Lighting Fixture Detection (Ceiling top 38%)
-          // -------------------------------------------------------------
+          // (A) Calibrated Ceiling Lighting Fixture Detection (upper 50% bright neutral emitters)
           const detectedLightBoxes = [];
-          const lightThreshold = Math.max(195, avgLuma + 55);
+          const lightThreshold = Math.max(178, avgLuma + 38);
           const lightColumns = new Array(5).fill(0);
-          let topLumaPoints = 0;
 
-          // Sample upper ceiling zone (0 to 30 rows out of 75)
-          for (let y = 0; y < 28; y += 2) {
+          for (let y = 0; y < 38; y += 2) {
             for (let x = 0; x < 100; x += 4) {
               const idx = (y * 100 + x) * 4;
-              const luma = d[idx] * 0.299 + d[idx + 1] * 0.587 + d[idx + 2] * 0.114;
-              if (luma > lightThreshold) {
+              const r = d[idx], g = d[idx + 1], b = d[idx + 2];
+              const luma = r * 0.299 + g * 0.587 + b * 0.114;
+              const chromaDiff = Math.max(r, g, b) - Math.min(r, g, b);
+              if (luma > lightThreshold && chromaDiff < 55) {
                 const col = Math.min(4, Math.floor(x / 20));
                 lightColumns[col]++;
-                topLumaPoints++;
               }
             }
           }
 
-          // If genuine localized bright emitters exist in ceiling
           lightColumns.forEach((count, colIdx) => {
-            if (count >= 4) {
-              const boxW = vW * 0.22;
+            if (count >= 3) {
+              const boxW = vW * 0.2;
               const boxH = vH * 0.12;
               const boxX = (colIdx / 5) * (vW - boxW) + 12;
               const boxY = vH * 0.04;
               detectedLightBoxes.push({
                 bbox: [boxX, boxY, boxW, boxH],
-                label: '💡 Light Fixture ON (~80W, 450 Lux)'
+                label: '💡 Light ON (~80W)'
               });
             }
           });
 
-          // -------------------------------------------------------------
-          // (B) Real Air Conditioner Detection (Upper-mid wall zone)
-          // -------------------------------------------------------------
+          // (B) Wall Split AC Unit Detection (upper-mid bright horizontal louver edges)
           const detectedAcBoxes = [];
           let horizontalEdges = 0;
           let acStartY = 0;
 
-          // Detect strong horizontal edge lines characteristic of split AC units
-          for (let y = 15; y < 45; y += 3) {
+          for (let y = 10; y < 48; y += 3) {
             let rowEdgeCount = 0;
             for (let x = 15; x < 85; x += 3) {
               const idxCurrent = (y * 100 + x) * 4;
               const idxBelow = ((y + 2) * 100 + x) * 4;
               const diff = Math.abs(d[idxCurrent] - d[idxBelow]) + Math.abs(d[idxCurrent + 1] - d[idxBelow + 1]);
-              if (diff > 75) {
+              if (diff > 52) {
                 rowEdgeCount++;
               }
             }
-            if (rowEdgeCount > 7) {
+            if (rowEdgeCount >= 6) {
               horizontalEdges++;
               if (!acStartY) acStartY = y;
             }
           }
 
           if (horizontalEdges >= 3) {
-            const acW = vW * 0.52;
-            const acH = vH * 0.18;
-            const acX = vW * 0.24;
+            const acW = vW * 0.5;
+            const acH = vH * 0.16;
+            const acX = vW * 0.25;
             const acY = (acStartY / 75) * vH;
             detectedAcBoxes.push({
               bbox: [acX, acY, acW, acH],
-              label: '❄️ AC Split Unit Active (~1800W, Cool 24°C)'
+              label: '❄️ AC Split Unit (~1800W)'
             });
           }
 
-          // -------------------------------------------------------------
-          // (C) Real Human Presence & Silhouette Detection
-          // -------------------------------------------------------------
-          const detectedPersonBoxes = [];
-          let skinPixels = 0;
-          let minX = 100, maxX = 0, minY = 75, maxY = 0;
-
-          // Scan mid and lower region (y: 15 to 70) for human chromaticity
-          for (let y = 15; y < 70; y += 2) {
-            for (let x = 10; x < 90; x += 2) {
-              const idx = (y * 100 + x) * 4;
-              const r = d[idx];
-              const g = d[idx + 1];
-              const b = d[idx + 2];
-
-              // Human skin-tone chromaticity condition
-              if (r > 65 && g > 45 && b > 25 && r > g && r > b && (r - g) >= 12 && (r - b) >= 15) {
-                skinPixels++;
-                if (x < minX) minX = x;
-                if (x > maxX) maxX = x;
-                if (y < minY) minY = y;
-                if (y > maxY) maxY = y;
+          // (C) Person Detection: Primary = TensorFlow COCO-SSD; Warmup Fallback = Optical Skin Cluster
+          let detectedPersonBoxes = cocoPersonsRef.current;
+          if (!cocoModel) {
+            const opticalPersons = [];
+            let skinPixels = 0;
+            let minX = 100, maxX = 0, minY = 75, maxY = 0;
+            for (let y = 10; y < 72; y += 2) {
+              for (let x = 5; x < 95; x += 2) {
+                const idx = (y * 100 + x) * 4;
+                const r = d[idx], g = d[idx + 1], b = d[idx + 2];
+                if (r > 55 && g > 38 && b > 20 && r > g && r > b && (r - g) >= 8 && (r - b) >= 12) {
+                  skinPixels++;
+                  if (x < minX) minX = x;
+                  if (x > maxX) maxX = x;
+                  if (y < minY) minY = y;
+                  if (y > maxY) maxY = y;
+                }
               }
             }
+            if (skinPixels >= 12 && (maxX - minX) > 8) {
+              const pX = (minX / 100) * vW;
+              const pY = (minY / 75) * vH;
+              const pW = Math.max(vW * 0.25, ((maxX - minX) / 100) * vW * 1.3);
+              const pH = Math.min(vH - pY, Math.max(vH * 0.4, ((maxY - minY) / 75) * vH * 1.4));
+              opticalPersons.push({
+                bbox: [pX, pY, pW, pH],
+                label: '👤 Person (Warming AI...)'
+              });
+            }
+            detectedPersonBoxes = opticalPersons;
           }
 
-          // A person is genuinely present if skin cluster exceeds threshold
-          if (skinPixels >= 18 && (maxX - minX) > 12) {
-            const pX = (minX / 100) * vW;
-            const pY = (minY / 75) * vH;
-            const pW = Math.max(vW * 0.28, ((maxX - minX) / 100) * vW * 1.3);
-            const pH = Math.min(vH - pY, Math.max(vH * 0.45, ((maxY - minY) / 75) * vH * 1.4));
-            detectedPersonBoxes.push({
-              bbox: [pX, pY, pW, pH],
-              label: '👤 Person Detected (Active Occupant)'
-            });
-          }
-
-          // Apply manual fine-tuning offsets if user adjusted
-          const finalPersonCount = Math.max(0, detectedPersonBoxes.length + manualOffsetP);
-          const finalLightCount = Math.max(0, detectedLightBoxes.length + manualOffsetL);
-          const finalAcCount = Math.max(0, detectedAcBoxes.length + manualOffsetA);
+          const offsets = manualOffsetsRef.current;
+          const finalPersonCount = Math.max(0, detectedPersonBoxes.length + offsets.p);
+          const finalLightCount = Math.max(0, detectedLightBoxes.length + offsets.l);
+          const finalAcCount = Math.max(0, detectedAcBoxes.length + offsets.a);
           const estWatts = (finalPersonCount * 35) + (finalLightCount * 80) + (finalAcCount * 1800);
           const estLux = Math.round(avgLuma * 2.8);
 
@@ -524,19 +567,19 @@ export default function PhoneCameraPage() {
           setDetectedAcs(finalAcCount);
           setTotalEstimatedWatts(estWatts);
           setLuxLevel(estLux);
-
         } catch (e) {
           console.warn('Vision engine pass:', e);
         }
       }
 
       // =============================================================
-      // Live 60 FPS Visual Bounding Boxes Render
+      // Live Visual Bounding Boxes Render (Synced via filterModeRef)
       // =============================================================
       const cache = detectionCacheRef.current;
+      const activeFilter = filterModeRef.current;
 
       // 1. Draw Lighting Fixtures (Amber Gold #f59e0b)
-      if (filterMode === 'all' || filterMode === 'lights') {
+      if (activeFilter === 'all' || activeFilter === 'lights') {
         cache.lights.forEach((light) => {
           const [x, y, w, h] = light.bbox;
           ctx.strokeStyle = '#f59e0b';
@@ -545,8 +588,9 @@ export default function PhoneCameraPage() {
           ctx.shadowBlur = 10;
           ctx.strokeRect(x, y, w, h);
 
+          ctx.shadowBlur = 0;
           ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
-          ctx.fillRect(x, y > 20 ? y - 18 : y, 220, 18);
+          ctx.fillRect(x, y > 20 ? y - 18 : y, 160, 18);
           ctx.fillStyle = '#f59e0b';
           ctx.font = 'bold 11px monospace';
           ctx.fillText(light.label, x + 4, y > 20 ? y - 5 : y + 13);
@@ -554,7 +598,7 @@ export default function PhoneCameraPage() {
       }
 
       // 2. Draw AC Units (Electric Cyan #06b6d4)
-      if (filterMode === 'all' || filterMode === 'ac') {
+      if (activeFilter === 'all' || activeFilter === 'ac') {
         cache.acs.forEach((ac) => {
           const [x, y, w, h] = ac.bbox;
           ctx.strokeStyle = '#06b6d4';
@@ -563,8 +607,9 @@ export default function PhoneCameraPage() {
           ctx.shadowBlur = 12;
           ctx.strokeRect(x, y, w, h);
 
+          ctx.shadowBlur = 0;
           ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
-          ctx.fillRect(x, y > 20 ? y - 18 : y, 250, 18);
+          ctx.fillRect(x, y > 20 ? y - 18 : y, 195, 18);
           ctx.fillStyle = '#06b6d4';
           ctx.font = 'bold 11px monospace';
           ctx.fillText(ac.label, x + 4, y > 20 ? y - 5 : y + 13);
@@ -572,7 +617,7 @@ export default function PhoneCameraPage() {
       }
 
       // 3. Draw Persons (Neon Emerald #10b981)
-      if (filterMode === 'all' || filterMode === 'persons') {
+      if (activeFilter === 'all' || activeFilter === 'persons') {
         cache.persons.forEach((person) => {
           const [x, y, w, h] = person.bbox;
           ctx.strokeStyle = '#10b981';
@@ -581,8 +626,9 @@ export default function PhoneCameraPage() {
           ctx.shadowBlur = 12;
           ctx.strokeRect(x, y, w, h);
 
+          ctx.shadowBlur = 0;
           ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
-          ctx.fillRect(x, y > 20 ? y - 18 : y, 210, 18);
+          ctx.fillRect(x, y > 20 ? y - 18 : y, 170, 18);
           ctx.fillStyle = '#10b981';
           ctx.font = 'bold 11px monospace';
           ctx.fillText(person.label, x + 4, y > 20 ? y - 5 : y + 13);
@@ -591,16 +637,16 @@ export default function PhoneCameraPage() {
 
       // Live FPS Calculation
       framesRenderedRef.current++;
-      const now = performance.now();
       if (now - lastFpsTimeRef.current >= 1000) {
-        const measuredFps = Math.round((framesRenderedRef.current * 1000) / (now - lastFpsTimeRef.current));
-        setFps(measuredFps || 45);
+        const measuredFps = Math.round((framesRenderedRef.current * 1000) / (now - lastFpsTimeRef.current)) || 30;
+        fpsRef.current = measuredFps;
+        setFps(measuredFps);
         framesRenderedRef.current = 0;
         lastFpsTimeRef.current = now;
       }
 
-      // Emit Lightweight Pure JSON Telemetry every 350ms (takes < 0.1ms, zero lag!)
-      if (now - lastEmitTimeRef.current >= 350) {
+      // Emit Lightweight Pure JSON Telemetry every 300ms
+      if (now - lastEmitTimeRef.current >= 300) {
         lastEmitTimeRef.current = now;
         emitTelemetryJson();
       }
@@ -613,16 +659,17 @@ export default function PhoneCameraPage() {
 
   const emitTelemetryJson = () => {
     const cache = detectionCacheRef.current;
+    const activeFilter = filterModeRef.current;
     const payload = {
       type: 'camera:phone_update',
       token,
       roomId: roomInfo.roomId || 'main-204',
-      personCount: filterMode === 'ac' || filterMode === 'lights' ? 0 : cache.personCount,
-      lightCount: filterMode === 'persons' ? 0 : cache.lightCount,
-      acCount: filterMode === 'persons' ? 0 : cache.acCount,
+      personCount: activeFilter === 'ac' || activeFilter === 'lights' ? 0 : cache.personCount,
+      lightCount: activeFilter === 'persons' ? 0 : cache.lightCount,
+      acCount: activeFilter === 'persons' ? 0 : cache.acCount,
       totalWatts: cache.totalWatts,
       luxLevel: cache.lux,
-      fps: fps || 30,
+      fps: fpsRef.current || 30,
       timestamp: Date.now()
     };
 
@@ -685,16 +732,17 @@ export default function PhoneCameraPage() {
 
       try {
         const jpegData = canvas.toDataURL('image/jpeg', 0.55);
+        const activeFilter = filterModeRef.current;
         const payload = {
           type: 'camera:phone_update',
           token,
           roomId: roomInfo.roomId || 'main-204',
-          personCount: cache.personCount,
-          lightCount: cache.lightCount,
-          acCount: cache.acCount,
+          personCount: activeFilter === 'ac' || activeFilter === 'lights' ? 0 : cache.personCount,
+          lightCount: activeFilter === 'persons' ? 0 : cache.lightCount,
+          acCount: activeFilter === 'persons' ? 0 : cache.acCount,
           totalWatts: cache.totalWatts,
           luxLevel: cache.lux,
-          fps: fps || 30,
+          fps: fpsRef.current || 30,
           preview: jpegData,
           timestamp: Date.now()
         };
@@ -761,17 +809,26 @@ export default function PhoneCameraPage() {
           </div>
         </div>
 
-        {/* Status Chip (Standby vs Live Broadcasting) */}
+        {/* Status Chip (AI Ready + Standby/Live) */}
         <div className="flex items-center gap-2">
+          <div
+            className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+              aiModelReady
+                ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+            }`}
+          >
+            {aiModelReady ? 'COCO-SSD Ready' : 'AI Loading...'}
+          </div>
           {cameraState === 'active' ? (
             <div className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-xs font-mono font-bold text-emerald-300 animate-pulse">
               <Radio className="w-3.5 h-3.5 text-emerald-400" />
-              <span>LIVE ({fps || 45} FPS)</span>
+              <span>LIVE ({fps || 30} FPS)</span>
             </div>
           ) : (
             <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-800 border border-white/10 text-[11px] font-mono text-slate-400">
               <span className="w-2 h-2 rounded-full bg-slate-500" />
-              <span>Standby</span>
+              <span>{peerStatus === 'connected' ? 'Paired' : 'Standby'}</span>
             </div>
           )}
         </div>
