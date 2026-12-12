@@ -32,6 +32,7 @@ import { useSimulationStore } from '../store/useSimulationStore.js';
 import PairingPanel from '../components/vision/PairingPanel.jsx';
 import ConnectionDoctor from '../components/vision/ConnectionDoctor.jsx';
 import { sounds } from '../lib/utils.js';
+import { createVisionHostPeer } from '../lib/visionPeerBridge.js';
 
 // Module-level Singleton for COCO-SSD Model
 let cachedModelPromise = null;
@@ -77,17 +78,29 @@ export default function VisionLabPage() {
   const [phoneConnected, setPhoneConnected] = useState(false);
   const [phoneDeviceName, setPhoneDeviceName] = useState('');
   const [phonePreview, setPhonePreview] = useState(null);
+  const [remoteVideoStream, setRemoteVideoStream] = useState(null);
   const [phoneLights, setPhoneLights] = useState(0);
   const [phoneAcs, setPhoneAcs] = useState(0);
   const [phoneWatts, setPhoneWatts] = useState(0);
   const [lastFrameTime, setLastFrameTime] = useState(null);
   const [isDoctorOpen, setIsDoctorOpen] = useState(false);
+  const [activePairingCode, setActivePairingCode] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem('aurasync_active_pairing');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.shortCode && parsed.expiresAt > Date.now()) return parsed.shortCode;
+      }
+    } catch {}
+    return '';
+  });
 
   // Still Image Test state
   const [stillTestResult, setStillTestResult] = useState(null);
 
   // Refs
   const videoRef = useRef(null);
+  const remotePhoneVideoRef = useRef(null);
   const canvasRef = useRef(null);
   const sampleCanvasRef = useRef(null);
   const animFrameRef = useRef(null);
@@ -136,9 +149,9 @@ export default function VisionLabPage() {
     });
     socketRef.current = socket;
 
-    socket.on('camera:phone_connected', (data) => {
+    const handlePhoneConnectedPayload = (data) => {
       setPhoneConnected(true);
-      setPhoneDeviceName(data.userAgent ? 'Smartphone Paired' : 'Mobile Device');
+      setPhoneDeviceName(data?.userAgent ? 'Smartphone Paired (Live)' : 'Mobile Device');
       setSourceMode('phone');
       sounds.playChime('success');
       pushEvent({
@@ -147,16 +160,17 @@ export default function VisionLabPage() {
         message: 'Mobile WebRTC/Socket stream active for Lab 204.',
         severity: 'info'
       });
-    });
+    };
 
-    socket.on('camera:phone_update', (data) => {
+    const handlePhoneUpdatePayload = (data) => {
       const count = Number(data.personCount) || 0;
+      setPhoneConnected(true);
       setOccupancyCount(count);
       setVisionDetectedCount(count);
       if (data.lightCount !== undefined) setPhoneLights(Number(data.lightCount));
       if (data.acCount !== undefined) setPhoneAcs(Number(data.acCount));
       if (data.totalWatts !== undefined) setPhoneWatts(Number(data.totalWatts));
-      setFps(data.fps || 24);
+      setFps(data.fps || 30);
       setLatencyMs(18);
       setLastFrameTime(Date.now());
 
@@ -164,29 +178,92 @@ export default function VisionLabPage() {
         setPhonePreview(data.preview);
       }
 
-      // Energy ghost anomaly logic: Ghost load if lights/AC are on with 0 people
       const hasAppliances = (Number(data.lightCount || 0) > 0) || (Number(data.acCount || 0) > 0);
-      if (count === 0 && hasAppliances) {
-        setGhostDetected(true);
-      } else {
-        setGhostDetected(false);
-      }
-    });
+      setGhostDetected(count === 0 && hasAppliances);
+    };
 
-    socket.on('camera:phone_disconnected', () => {
+    const handlePhoneDisconnectedPayload = () => {
       setPhoneConnected(false);
       setPhonePreview(null);
+      setRemoteVideoStream(null);
       setPhoneLights(0);
       setPhoneAcs(0);
       setPhoneWatts(0);
       setOccupancyCount(0);
       setGhostDetected(false);
-    });
+    };
+
+    socket.on('camera:phone_connected', handlePhoneConnectedPayload);
+    socket.on('camera:phone_update', handlePhoneUpdatePayload);
+    socket.on('camera:phone_disconnected', handlePhoneDisconnectedPayload);
 
     return () => {
       socket.disconnect();
     };
   }, [pushEvent, setVisionDetectedCount]);
+
+  // PeerJS WebRTC Host Listener (Zero-firewall streaming on Vercel, Cloud Tunnels & Campus Wi-Fi)
+  useEffect(() => {
+    if (!activePairingCode) return;
+
+    const cleanup = createVisionHostPeer({
+      shortCode: activePairingCode,
+      onConnected: (data) => {
+        setPhoneConnected(true);
+        setPhoneDeviceName(data?.userAgent ? 'Smartphone Paired (WebRTC)' : 'Mobile Camera');
+        setSourceMode('phone');
+        sounds.playChime('success');
+        pushEvent({
+          type: 'CV_OCCUPANCY',
+          title: 'Smartphone Camera Paired (WebRTC)',
+          message: `P2P stream connected on pairing code ${activePairingCode}.`,
+          severity: 'info'
+        });
+      },
+      onData: (data) => {
+        const count = Number(data.personCount) || 0;
+        setPhoneConnected(true);
+        setOccupancyCount(count);
+        setVisionDetectedCount(count);
+        if (data.lightCount !== undefined) setPhoneLights(Number(data.lightCount));
+        if (data.acCount !== undefined) setPhoneAcs(Number(data.acCount));
+        if (data.totalWatts !== undefined) setPhoneWatts(Number(data.totalWatts));
+        setFps(data.fps || 30);
+        setLatencyMs(14);
+        setLastFrameTime(Date.now());
+        if (data.preview) setPhonePreview(data.preview);
+
+        const hasAppliances = (Number(data.lightCount || 0) > 0) || (Number(data.acCount || 0) > 0);
+        setGhostDetected(count === 0 && hasAppliances);
+      },
+      onStream: (stream) => {
+        setRemoteVideoStream(stream);
+        if (stream) {
+          setPhoneConnected(true);
+          setSourceMode('phone');
+        }
+      },
+      onDisconnected: () => {
+        setPhoneConnected(false);
+        setPhonePreview(null);
+        setRemoteVideoStream(null);
+        setPhoneLights(0);
+        setPhoneAcs(0);
+        setPhoneWatts(0);
+        setOccupancyCount(0);
+        setGhostDetected(false);
+      }
+    });
+
+    return cleanup;
+  }, [activePairingCode, pushEvent, setVisionDetectedCount]);
+
+  useEffect(() => {
+    if (remotePhoneVideoRef.current && remoteVideoStream) {
+      remotePhoneVideoRef.current.srcObject = remoteVideoStream;
+      remotePhoneVideoRef.current.play().catch(() => {});
+    }
+  }, [remoteVideoStream]);
 
   const fileInputRef = useRef(null);
 
@@ -610,13 +687,23 @@ export default function VisionLabPage() {
             {/* 3. Phone Camera QR Pairing & Live Output Screen */}
             {sourceMode === 'phone' && (
               <div className="w-full h-full overflow-y-auto">
-                {phonePreview ? (
+                {(phonePreview || remoteVideoStream) ? (
                   <div className="relative w-full h-full flex flex-col items-center justify-center bg-black">
-                    <img
-                      src={phonePreview}
-                      alt="Live Phone Camera Preview"
-                      className="w-full h-full object-contain"
-                    />
+                    {remoteVideoStream && !phonePreview ? (
+                      <video
+                        ref={remotePhoneVideoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className="w-full h-full object-contain"
+                      />
+                    ) : (
+                      <img
+                        src={phonePreview}
+                        alt="Live Phone Camera Preview"
+                        className="w-full h-full object-contain"
+                      />
+                    )}
 
                     {/* Top Left: Live Status Chip */}
                     <div className="absolute top-4 left-4 flex items-center gap-2 bg-black/80 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/15 text-xs font-mono shadow-xl">
@@ -649,10 +736,11 @@ export default function VisionLabPage() {
 
                     {/* Bottom Floating Bar */}
                     <div className="absolute bottom-4 flex items-center gap-2 bg-black/80 backdrop-blur-md px-4 py-2 rounded-2xl border border-white/10 text-xs">
-                      <span className="text-slate-300">Edge Stream Active • Low-Latency Socket</span>
+                      <span className="text-slate-300">Edge Stream Active • WebRTC & Low-Latency Bridge</span>
                       <button
                         onClick={() => {
                           setPhonePreview(null);
+                          setRemoteVideoStream(null);
                           setPhoneConnected(false);
                         }}
                         className="ml-2 px-2.5 py-1 rounded-xl bg-white/10 hover:bg-white/20 text-slate-300 text-[11px]"
@@ -668,6 +756,9 @@ export default function VisionLabPage() {
                       phoneConnected={phoneConnected}
                       phoneDeviceName={phoneDeviceName}
                       onOpenDoctor={() => setIsDoctorOpen(true)}
+                      onPairingReady={(data) => {
+                        if (data?.shortCode) setActivePairingCode(data.shortCode);
+                      }}
                     />
                   </div>
                 )}

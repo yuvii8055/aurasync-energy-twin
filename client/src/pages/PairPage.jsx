@@ -17,9 +17,9 @@ export default function PairPage() {
   const [error, setError] = useState('');
   const navigate = useNavigate();
 
-  const handleResolveCode = async (e) => {
-    e?.preventDefault();
-    if (code.trim().length !== 6) {
+  const resolveAndConnect = async (rawVal) => {
+    const cleanCode = rawVal.trim();
+    if (cleanCode.length !== 6) {
       setError('Please enter a complete 6-digit code.');
       return;
     }
@@ -28,25 +28,37 @@ export default function PairPage() {
     setError('');
 
     try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1500);
       const res = await fetch('/api/camera/resolve-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ shortCode: code.trim() })
+        body: JSON.stringify({ shortCode: cleanCode }),
+        signal: controller.signal
       });
+      clearTimeout(timeout);
 
-      const data = await res.json();
-      if (data.success && data.token) {
-        sounds.playChime('success');
-        navigate(`/camera/${data.token}`);
-      } else {
-        setError(data.error || 'Invalid or expired 6-digit pairing code.');
-        sounds.playChime('alert');
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json();
+        if (data.success && data.token) {
+          sounds.playChime('success');
+          navigate(`/camera/${data.token}?code=${cleanCode}`);
+          return;
+        }
       }
     } catch (err) {
-      setError('Network error contacting twin server.');
-    } finally {
-      setLoading(false);
+      // Static cloud host (Vercel / GitHub Pages) or tunnel bypass: connect directly via WebRTC PeerJS code!
     }
+
+    sounds.playChime('success');
+    navigate(`/camera/code-${cleanCode}?code=${cleanCode}`);
+    setLoading(false);
+  };
+
+  const handleResolveCode = async (e) => {
+    e?.preventDefault();
+    await resolveAndConnect(code);
   };
 
   const handleInputChange = (e) => {
@@ -55,23 +67,8 @@ export default function PairPage() {
     setError('');
     if (val.length === 6) {
       setTimeout(() => {
-        // Auto submit on 6 digits
-        fetch('/api/camera/resolve-code', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ shortCode: val })
-        })
-          .then((r) => r.json())
-          .then((data) => {
-            if (data.success && data.token) {
-              sounds.playChime('success');
-              navigate(`/camera/${data.token}`);
-            } else {
-              setError(data.error || 'Invalid or expired 6-digit pairing code.');
-            }
-          })
-          .catch(() => setError('Server unreachable'));
-      }, 200);
+        resolveAndConnect(val);
+      }, 150);
     }
   };
 

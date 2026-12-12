@@ -225,6 +225,7 @@ export default function App() {
     return (
       <Routes>
         <Route path="/camera/:token" element={<PhoneCameraPage />} />
+        <Route path="/camera" element={<PhoneCameraPage />} />
         <Route path="/pair" element={<PairPage />} />
       </Routes>
     );

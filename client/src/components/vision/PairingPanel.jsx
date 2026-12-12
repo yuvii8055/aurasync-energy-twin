@@ -18,15 +18,30 @@ import {
 } from 'lucide-react';
 import { sounds } from '../../lib/utils.js';
 
+const CLOUD_BRIDGE_ORIGIN = 'https://aurasync-energy-twin.vercel.app';
+
+const isLocalPrivateHost = (hostname) => {
+  if (!hostname) return true;
+  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') return true;
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(hostname)) return true;
+  return false;
+};
+
 export default function PairingPanel({
   roomId = 'main-204',
   phoneConnected,
   phoneDeviceName,
-  onOpenDoctor
+  onOpenDoctor,
+  onPairingReady
 }) {
   const [netInfo, setNetInfo] = useState(null);
   const [selectedIp, setSelectedIp] = useState('');
-  const [publicBaseUrlInput, setPublicBaseUrlInput] = useState('');
+  const [publicBaseUrlInput, setPublicBaseUrlInput] = useState(() => {
+    if (typeof window !== 'undefined' && !isLocalPrivateHost(window.location.hostname)) {
+      return window.location.origin;
+    }
+    return '';
+  });
   const [activeBaseUrl, setActiveBaseUrl] = useState('');
   const [pairData, setPairData] = useState(null);
   const [qrDataUrl, setQrDataUrl] = useState('');
@@ -36,23 +51,47 @@ export default function PairingPanel({
   const [copiedCode, setCopiedCode] = useState(false);
   const [timeLeft, setTimeLeft] = useState(600); // 10 minutes in seconds
 
-  // Fetch Network Info from Server on Mount
+  const notifyPairingReady = (data) => {
+    if (data && data.shortCode) {
+      try {
+        sessionStorage.setItem('aurasync_active_pairing', JSON.stringify(data));
+      } catch {}
+      onPairingReady?.(data);
+    }
+  };
+
+  // Fetch Network Info from Server on Mount (skip if already on cloud host)
   const fetchNetworkInfo = async () => {
+    const isCloud = typeof window !== 'undefined' && !isLocalPrivateHost(window.location.hostname);
+    if (isCloud) {
+      return { isCloud: true, origin: window.location.origin };
+    }
+
     try {
-      const res = await fetch('/api/network/info');
-      const json = await res.json();
-      if (json.success) {
-        setNetInfo(json.data);
-        const bestIp = json.data.defaultIp || '127.0.0.1';
-        setSelectedIp(bestIp);
-        if (json.data.tunnelUrl) {
-          setPublicBaseUrlInput(json.data.tunnelUrl);
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1800);
+      const res = await fetch('/api/network/info', { signal: controller.signal });
+      clearTimeout(timeout);
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const json = await res.json();
+        if (json.success) {
+          setNetInfo(json.data);
+          const bestIp = json.data.defaultIp || '127.0.0.1';
+          setSelectedIp(bestIp);
+          if (json.data.tunnelUrl) {
+            setPublicBaseUrlInput(json.data.tunnelUrl);
+          } else {
+            // Default to Cloud WebRTC Bridge on localhost so phone never hits Windows Firewall timeout
+            setPublicBaseUrlInput(CLOUD_BRIDGE_ORIGIN);
+          }
+          return json.data;
         }
-        return json.data;
       }
     } catch (e) {
-      console.warn('Network discovery error:', e);
+      console.info('Network discovery fallback to Cloud WebRTC Bridge');
     }
+    setPublicBaseUrlInput(CLOUD_BRIDGE_ORIGIN);
     return null;
   };
 
@@ -61,69 +100,93 @@ export default function PairingPanel({
     setQrLoading(true);
     setQrError(null);
 
-    // Try server API first
-    try {
-      const body = {
-        roomId,
-        selectedIp: ipToUse || selectedIp,
-        publicBaseUrl: tunnelToUse !== undefined ? tunnelToUse : publicBaseUrlInput
-      };
+    const isCloud = typeof window !== 'undefined' && !isLocalPrivateHost(window.location.hostname);
+    const effectiveTunnel = tunnelToUse !== undefined
+      ? tunnelToUse
+      : (publicBaseUrlInput || (isCloud ? window.location.origin : CLOUD_BRIDGE_ORIGIN));
 
-      const res = await fetch('/api/camera/pair', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success && data.token) {
-          setPairData(data);
-          setActiveBaseUrl(data.baseUrl || '');
-          const expiresSeconds = Math.max(0, Math.round((data.expiresAt - Date.now()) / 1000));
-          setTimeLeft(expiresSeconds || 600);
+    // Try server API only when running against local/tunnel backend
+    if (!isCloud) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 1800);
+        const body = {
+          roomId,
+          selectedIp: ipToUse || selectedIp,
+          publicBaseUrl: effectiveTunnel
+        };
 
-          try {
-            const generatedQr = await QRCode.toDataURL(data.url, {
-              width: 320,
-              margin: 2,
-              errorCorrectionLevel: 'M',
-              color: { dark: '#000000', light: '#ffffff' }
-            });
-            setQrDataUrl(generatedQr);
-            setQrLoading(false);
-            return;
-          } catch (qErr) {
-            if (data.qrDataUrl) {
-              setQrDataUrl(data.qrDataUrl);
+        const res = await fetch('/api/camera/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+        clearTimeout(timeout);
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = await res.json();
+          if (data.success && data.token && data.shortCode) {
+            const sep = data.url.includes('?') ? '&' : '?';
+            const enrichedUrl = data.url.includes('code=')
+              ? data.url
+              : `${data.url}${sep}code=${data.shortCode}&room=${roomId}`;
+            const enrichedData = { ...data, url: enrichedUrl };
+
+            setPairData(enrichedData);
+            setActiveBaseUrl(data.baseUrl || effectiveTunnel);
+            const expiresSeconds = Math.max(0, Math.round((data.expiresAt - Date.now()) / 1000));
+            setTimeLeft(expiresSeconds || 600);
+            notifyPairingReady(enrichedData);
+
+            try {
+              const generatedQr = await QRCode.toDataURL(enrichedUrl, {
+                width: 320,
+                margin: 2,
+                errorCorrectionLevel: 'M',
+                color: { dark: '#000000', light: '#ffffff' }
+              });
+              setQrDataUrl(generatedQr);
               setQrLoading(false);
               return;
+            } catch (qErr) {
+              if (data.qrDataUrl) {
+                setQrDataUrl(data.qrDataUrl);
+                setQrLoading(false);
+                return;
+              }
             }
           }
         }
+      } catch (err) {
+        console.info('Server pairing endpoint bypassed, using client WebRTC pairing generator');
       }
-    } catch (err) {
-      console.info('Server pairing endpoint bypassed, using client autonomous generator');
     }
 
-    // Autonomous Client-Side Cryptographic Pairing Generator (Vercel / Cloud / Offline)
+    // Autonomous Client-Side Cryptographic Pairing Generator (Vercel / Cloud / Zero-Firewall Bridge)
     const token = 'pair_' + Math.random().toString(36).substring(2, 10);
-    const shortcode = String(Math.floor(100000 + Math.random() * 900000));
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://aurasync-energy-twin.vercel.app';
-    const pairUrl = `${origin}/camera?token=${token}&shortcode=${shortcode}&room=${roomId}`;
+    const shortCode = String(Math.floor(100000 + Math.random() * 900000));
+    const baseOrigin = effectiveTunnel
+      ? effectiveTunnel.replace(/\/+$/, '')
+      : (typeof window !== 'undefined' && !isLocalPrivateHost(window.location.hostname)
+          ? window.location.origin
+          : CLOUD_BRIDGE_ORIGIN);
+    const pairUrl = `${baseOrigin}/camera/${token}?code=${shortCode}&room=${roomId}`;
 
     const clientData = {
       success: true,
       token,
-      shortcode,
+      shortCode,
       url: pairUrl,
       roomId,
       expiresAt: Date.now() + 600 * 1000,
-      baseUrl: origin
+      baseUrl: baseOrigin
     };
 
     setPairData(clientData);
-    setActiveBaseUrl(origin);
+    setActiveBaseUrl(baseOrigin);
     setTimeLeft(600);
+    notifyPairingReady(clientData);
 
     try {
       const generatedQr = await QRCode.toDataURL(pairUrl, {
@@ -142,10 +205,12 @@ export default function PairingPanel({
 
   useEffect(() => {
     fetchNetworkInfo().then((info) => {
-      if (info) {
-        generatePairing(info.defaultIp, info.tunnelUrl || '');
+      if (info?.isCloud) {
+        generatePairing('', info.origin);
+      } else if (info) {
+        generatePairing(info.defaultIp, info.tunnelUrl || CLOUD_BRIDGE_ORIGIN);
       } else {
-        generatePairing('127.0.0.1', '');
+        generatePairing('127.0.0.1', CLOUD_BRIDGE_ORIGIN);
       }
     });
   }, [roomId]);
@@ -396,19 +461,21 @@ export default function PairingPanel({
             </div>
           </div>
 
-          {/* Network Interface & Tunnel Selectors (Section B.3 Priority) */}
+          {/* Network Interface & Cloud Bridge / Tunnel Selectors */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
             {/* 1. LAN IP Dropdown */}
             <div className="space-y-1">
               <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider flex items-center gap-1">
                 <Wifi className="w-3 h-3 text-emerald-400" />
-                LAN Interface (Wi-Fi):
+                LAN Interface (Same Wi-Fi):
               </span>
               <select
                 value={selectedIp}
                 onChange={(e) => {
-                  setSelectedIp(e.target.value);
-                  generatePairing(e.target.value, publicBaseUrlInput);
+                  const newIp = e.target.value;
+                  setSelectedIp(newIp);
+                  setPublicBaseUrlInput('');
+                  generatePairing(newIp, '');
                 }}
                 className="w-full bg-black/80 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs text-white font-mono focus:border-cyan-400 focus:outline-hidden"
               >
@@ -418,21 +485,36 @@ export default function PairingPanel({
                   </option>
                 ))}
                 {(!netInfo?.lanInterfaces || netInfo.lanInterfaces.length === 0) && (
-                  <option value="127.0.0.1">Localhost (127.0.0.1)</option>
+                  <option value="127.0.0.1">Cloud WebRTC Bridge Active</option>
                 )}
               </select>
             </div>
 
-            {/* 2. Public Base URL (Tunnel) Input */}
+            {/* 2. Public Base URL (Cloud Bridge / Tunnel) Input */}
             <div className="space-y-1">
-              <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider flex items-center gap-1">
-                <Globe className="w-3 h-3 text-cyan-400" />
-                Public Base URL (Tunnel):
-              </span>
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider flex items-center gap-1">
+                  <Globe className="w-3 h-3 text-cyan-400" />
+                  Cloud / Tunnel URL:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const bridge = (!isLocalPrivateHost(window.location.hostname))
+                      ? window.location.origin
+                      : CLOUD_BRIDGE_ORIGIN;
+                    setPublicBaseUrlInput(bridge);
+                    generatePairing(selectedIp, bridge);
+                  }}
+                  className="text-[10px] text-emerald-400 hover:text-emerald-300 font-bold underline cursor-pointer"
+                >
+                  Use Cloud Bridge
+                </button>
+              </div>
               <div className="flex gap-1.5">
                 <input
                   type="text"
-                  placeholder="https://xyz.ngrok-free.app"
+                  placeholder={CLOUD_BRIDGE_ORIGIN}
                   value={publicBaseUrlInput}
                   onChange={(e) => setPublicBaseUrlInput(e.target.value)}
                   onBlur={() => generatePairing(selectedIp, publicBaseUrlInput)}
@@ -440,7 +522,7 @@ export default function PairingPanel({
                 />
                 <button
                   onClick={() => generatePairing(selectedIp, publicBaseUrlInput)}
-                  className="px-2.5 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-semibold"
+                  className="px-2.5 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-semibold cursor-pointer"
                 >
                   Apply
                 </button>
@@ -448,12 +530,23 @@ export default function PairingPanel({
             </div>
           </div>
 
-          {/* Warning Chip if only localhost is available (Section B.3) */}
-          {isLocalhostOnly && !publicBaseUrlInput && (
+          {/* Info / Warning Chip only if truly targeting unreachable 127.0.0.1 */}
+          {isLocalhostOnly && !publicBaseUrlInput && isLocalPrivateHost(typeof window !== 'undefined' ? window.location.hostname : 'localhost') && (
             <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-xs text-amber-300 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <span>
-                <strong>Warning:</strong> Phone cannot reach localhost. Choose a LAN IP from the dropdown or start a tunnel (<code className="text-amber-200 font-mono">npm run tunnel:cf</code>).
+                <strong>Tip:</strong> If phone shows "taking too long to respond" on Wi-Fi, click{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPublicBaseUrlInput(CLOUD_BRIDGE_ORIGIN);
+                    generatePairing(selectedIp, CLOUD_BRIDGE_ORIGIN);
+                  }}
+                  className="underline font-bold text-emerald-300 cursor-pointer"
+                >
+                  Use Cloud Bridge
+                </button>{' '}
+                to bypass Wi-Fi firewall restrictions.
               </span>
             </div>
           )}

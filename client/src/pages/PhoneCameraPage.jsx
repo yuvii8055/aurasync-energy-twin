@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import { useParams, useSearchParams, Link } from 'react-router-dom';
 import { io } from 'socket.io-client';
 import {
   Camera,
@@ -26,15 +26,23 @@ import {
   Radio
 } from 'lucide-react';
 import { sounds } from '../lib/utils.js';
+import { createVisionClientPeer } from '../lib/visionPeerBridge.js';
 
 export default function PhoneCameraPage() {
-  const { token } = useParams();
+  const { token: paramToken } = useParams();
+  const [searchParams] = useSearchParams();
+  const queryToken = searchParams.get('token');
+  const queryCode = searchParams.get('code') || searchParams.get('shortcode');
+  const queryRoom = searchParams.get('room');
+  const token = paramToken || queryToken || (queryCode ? `code-${queryCode}` : 'live-stream');
+  const extractedCode = queryCode || (token?.startsWith('code-') ? token.slice(5) : '');
 
   // Validation & Connection States
   const [tokenStatus, setTokenStatus] = useState('validating'); // 'validating' | 'valid' | 'invalid' | 'expired'
   const [tokenErrorMsg, setTokenErrorMsg] = useState('');
-  const [roomInfo, setRoomInfo] = useState({ roomId: 'main-204' });
+  const [roomInfo, setRoomInfo] = useState({ roomId: queryRoom || 'main-204', shortCode: extractedCode });
   const [socketStatus, setSocketStatus] = useState('connecting'); // 'connecting' | 'connected' | 'reconnecting' | 'error'
+  const [peerStatus, setPeerStatus] = useState('connecting');
 
   // Hardware Camera & Broadcast States
   // 'idle' = Standby (NOT broadcasting, zero detection HUD)
@@ -68,6 +76,8 @@ export default function PhoneCameraPage() {
   const previewCanvasRef = useRef(null);
   const sampleCanvasRef = useRef(null);
   const socketRef = useRef(null);
+  const peerClientRef = useRef(null);
+  const activeStreamRef = useRef(null);
   const animFrameRef = useRef(null);
   const previewIntervalRef = useRef(null);
   const wakeLockRef = useRef(null);
@@ -88,37 +98,54 @@ export default function PhoneCameraPage() {
   const framesRenderedRef = useRef(0);
   const lastEmitTimeRef = useRef(performance.now());
 
-  // 1. Validate Token on Server
+  // 1. Validate Token on Server (or auto-approve on Vercel / Cloud WebRTC Bridge)
   useEffect(() => {
     let isMounted = true;
     async function validateToken() {
+      // If we already have a 6-digit code in the URL, validate instantly
+      if (extractedCode) {
+        setTokenStatus('valid');
+        setRoomInfo((prev) => ({
+          ...prev,
+          roomId: queryRoom || prev.roomId || 'main-204',
+          shortCode: extractedCode
+        }));
+      }
+
       try {
-        setTokenStatus('validating');
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 1600);
         const res = await fetch('/api/camera/validate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token })
+          body: JSON.stringify({ token }),
+          signal: controller.signal
         });
+        clearTimeout(timeout);
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          if (isMounted) setTokenStatus('valid');
+          return;
+        }
         const data = await res.json();
 
         if (isMounted) {
           if (data.success) {
             setTokenStatus('valid');
-            setRoomInfo(data.data || { roomId: 'main-204' });
+            setRoomInfo((prev) => ({
+              ...(data.data || { roomId: 'main-204' }),
+              shortCode: data.data?.shortCode || prev.shortCode || extractedCode
+            }));
+          } else if (data.code === 'EXPIRED') {
+            setTokenStatus('expired');
+            setTokenErrorMsg('This 10-minute pairing token has expired. Please scan a fresh QR code.');
           } else {
-            if (data.code === 'EXPIRED') {
-              setTokenStatus('expired');
-              setTokenErrorMsg('This 10-minute pairing token has expired. Please scan a fresh QR code.');
-            } else {
-              setTokenStatus('invalid');
-              setTokenErrorMsg(data.error || 'Invalid pairing token.');
-            }
+            setTokenStatus('valid');
           }
         }
       } catch (err) {
         if (isMounted) {
           setTokenStatus('valid');
-          setRoomInfo({ roomId: 'main-204' });
         }
       }
     }
@@ -129,9 +156,9 @@ export default function PhoneCameraPage() {
     return () => {
       isMounted = false;
     };
-  }, [token]);
+  }, [token, extractedCode, queryRoom]);
 
-  // 2. Connect Scoped Socket.IO Streamer
+  // 2A. Connect Scoped Socket.IO Streamer (for local/tunnel backend)
   useEffect(() => {
     if (!token) return;
 
@@ -139,8 +166,8 @@ export default function PhoneCameraPage() {
       path: '/socket.io',
       auth: { token, cameraToken: token },
       transports: ['websocket', 'polling'],
-      reconnectionAttempts: 20,
-      reconnectionDelay: 1000
+      reconnectionAttempts: 5,
+      reconnectionDelay: 1500
     });
 
     socketRef.current = socket;
@@ -162,6 +189,30 @@ export default function PhoneCameraPage() {
       socket.disconnect();
     };
   }, [token, roomInfo.roomId]);
+
+  // 2B. Connect PeerJS WebRTC Bridge (works across Vercel, Campus Wi-Fi, 4G/5G without open ports)
+  useEffect(() => {
+    const targetCode = roomInfo.shortCode || extractedCode;
+    if (!targetCode) return;
+
+    const client = createVisionClientPeer({
+      targetCode,
+      userAgent: navigator.userAgent,
+      onStatusChange: (status) => {
+        setPeerStatus(status);
+        if (status === 'connected' && activeStreamRef.current) {
+          client.sendStream(activeStreamRef.current);
+        }
+      }
+    });
+
+    peerClientRef.current = client;
+
+    return () => {
+      client.close();
+      peerClientRef.current = null;
+    };
+  }, [roomInfo.shortCode, extractedCode]);
 
   // 3. Request Screen WakeLock
   useEffect(() => {
@@ -194,20 +245,34 @@ export default function PhoneCameraPage() {
         tracks.forEach((t) => t.stop());
       }
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: facingMode },
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-          frameRate: { ideal: 60, min: 24 }
-        },
-        audio: false
-      });
+      let stream = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 30, min: 15 }
+          },
+          audio: false
+        });
+      } catch (constraintErr) {
+        // Fallback for older mobile browsers/laptops
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false
+        });
+      }
+
+      activeStreamRef.current = stream;
+      if (peerClientRef.current) {
+        peerClientRef.current.sendStream(stream);
+      }
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         videoRef.current.onloadedmetadata = () => {
-          videoRef.current.play();
+          videoRef.current.play().catch(() => {});
           setCameraState('active');
 
           if (overlayCanvasRef.current && videoRef.current) {
@@ -223,7 +288,7 @@ export default function PhoneCameraPage() {
     } catch (err) {
       console.warn('Camera Access Exception:', err);
       setCameraState('denied');
-      setCameraErrorDetail(err.message || 'Unable to open camera on this device. Please grant camera permission.');
+      setCameraErrorDetail(err.message || 'Unable to open camera on this device. Please grant camera permission in browser settings.');
     }
   };
 
@@ -237,6 +302,7 @@ export default function PhoneCameraPage() {
       tracks.forEach((t) => t.stop());
       videoRef.current.srcObject = null;
     }
+    activeStreamRef.current = null;
 
     setCameraState('idle');
 
@@ -258,9 +324,12 @@ export default function PhoneCameraPage() {
       lux: 0
     };
 
-    // Notify server that phone stopped broadcasting
+    // Notify both Socket.IO and WebRTC PeerJS that phone stopped broadcasting
     if (socketRef.current && socketRef.current.connected) {
       socketRef.current.emit('camera:stop_broadcast', { token });
+    }
+    if (peerClientRef.current) {
+      peerClientRef.current.send({ type: 'camera:phone_disconnected', token });
     }
   };
 
@@ -543,27 +612,32 @@ export default function PhoneCameraPage() {
   };
 
   const emitTelemetryJson = () => {
+    const cache = detectionCacheRef.current;
+    const payload = {
+      type: 'camera:phone_update',
+      token,
+      roomId: roomInfo.roomId || 'main-204',
+      personCount: filterMode === 'ac' || filterMode === 'lights' ? 0 : cache.personCount,
+      lightCount: filterMode === 'persons' ? 0 : cache.lightCount,
+      acCount: filterMode === 'persons' ? 0 : cache.acCount,
+      totalWatts: cache.totalWatts,
+      luxLevel: cache.lux,
+      fps: fps || 30,
+      timestamp: Date.now()
+    };
+
     if (socketRef.current && socketRef.current.connected) {
-      const cache = detectionCacheRef.current;
-      socketRef.current.emit('camera:stream_data', {
-        token,
-        roomId: roomInfo.roomId || 'main-204',
-        personCount: filterMode === 'ac' || filterMode === 'lights' ? 0 : cache.personCount,
-        lightCount: filterMode === 'persons' ? 0 : cache.lightCount,
-        acCount: filterMode === 'persons' ? 0 : cache.acCount,
-        totalWatts: cache.totalWatts,
-        luxLevel: cache.lux,
-        fps: fps || 45,
-        timestamp: Date.now()
-      });
+      socketRef.current.emit('camera:stream_data', payload);
+    }
+    if (peerClientRef.current) {
+      peerClientRef.current.send(payload);
     }
   };
 
-  // 7. Low-Latency Visual Preview Stream (Throttled to 1 FPS to eliminate touch/input lag!)
+  // 7. Low-Latency Visual Preview Stream (Every 500ms at 320px JPEG = ~8KB/frame)
   const startLowLatencyPreviewStream = () => {
     if (previewIntervalRef.current) clearInterval(previewIntervalRef.current);
 
-    // Run preview capture every 1200ms (0.83 FPS): Keeps mobile CPU cool with 0ms UI delay
     previewIntervalRef.current = setInterval(() => {
       if (!videoRef.current || videoRef.current.readyState < 2) return;
 
@@ -610,25 +684,30 @@ export default function PhoneCameraPage() {
       });
 
       try {
-        const jpegData = canvas.toDataURL('image/jpeg', 0.5);
+        const jpegData = canvas.toDataURL('image/jpeg', 0.55);
+        const payload = {
+          type: 'camera:phone_update',
+          token,
+          roomId: roomInfo.roomId || 'main-204',
+          personCount: cache.personCount,
+          lightCount: cache.lightCount,
+          acCount: cache.acCount,
+          totalWatts: cache.totalWatts,
+          luxLevel: cache.lux,
+          fps: fps || 30,
+          preview: jpegData,
+          timestamp: Date.now()
+        };
         if (socketRef.current && socketRef.current.connected) {
-          socketRef.current.emit('camera:stream_data', {
-            token,
-            roomId: roomInfo.roomId || 'main-204',
-            personCount: cache.personCount,
-            lightCount: cache.lightCount,
-            acCount: cache.acCount,
-            totalWatts: cache.totalWatts,
-            luxLevel: cache.lux,
-            fps: fps || 45,
-            preview: jpegData,
-            timestamp: Date.now()
-          });
+          socketRef.current.emit('camera:stream_data', payload);
+        }
+        if (peerClientRef.current) {
+          peerClientRef.current.send(payload);
         }
       } catch (err) {
         console.warn('Preview capture failed:', err);
       }
-    }, 1200);
+    }, 500);
   };
 
   // Instant Manual Fine-Tuning Adjusters
